@@ -225,3 +225,20 @@ func TestNoTimesWritesNoMTimeProperty(t *testing.T) {
 		t.Fatalf("a defined time wrote %x", b.Bytes())
 	}
 }
+
+// A link whose entry cannot be created (here: a ModTime no FILETIME holds, and
+// an empty name) must report it and leave no half-recorded entry behind.
+func TestASymlinkThatCannotBeCreatedReportsIt(t *testing.T) {
+	z, _ := NewWriter(&memFile{})
+	z.ModTime = time.Date(40000, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := z.AddSymlink("l", "t"); err == nil {
+		t.Error("a link with an unrepresentable ModTime was accepted")
+	}
+	z.ModTime = time.Time{}
+	if err := z.AddSymlink("", "t"); err == nil {
+		t.Error("a link with no name was accepted")
+	}
+	if z.cur != nil {
+		t.Error("a refused link left an open entry")
+	}
+}
