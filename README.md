@@ -74,6 +74,18 @@ flag `0x8000`. `os.ModeDir` is `1 << 31`, so narrowing an `fs.FileMode` into
 sixteen bits drops every type bit: the constants written are `S_IFDIR 0o040000`,
 `S_IFREG 0o100000` and `S_IFLNK 0o120000`.
 
+`Writer.AddSymlink(name, target)` writes a symbolic link: the target path is the
+entry's stream and the attribute word carries `S_IFLNK`. `Writer.ModTime`, when
+set, records a `kMTime` (Windows FILETIME) for each entry started afterwards; a
+time outside the FILETIME range is refused, and left unset the output stays
+byte-for-byte deterministic.
+
+## Not supported
+
+There is no solid mode: every entry is its own folder, so the writer never
+shares a compression dictionary across files. Archives are larger than 7-Zip's
+default but every one is readable by any 7z implementation.
+
 ## Judged by 7-Zip
 
 Every archive the tests write is handed to `7zz t` and `7zz l -slt`, and the
