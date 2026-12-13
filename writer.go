@@ -7,9 +7,12 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"io"
 	"io/fs"
+	"math"
+	"time"
 	"unicode/utf16"
 )
 
@@ -44,6 +47,11 @@ const signatureLen = 32
 // before compression is added on top. A folder per entry also means an entry can
 // be read without decoding any other, which is what a solid archive gives up.
 type Writer struct {
+	// ModTime, when non-zero, is recorded as the modification time (kMTime) of
+	// every entry started after it is set. The default records none, which keeps
+	// the same input producing the same bytes.
+	ModTime time.Time
+
 	w      io.WriteSeeker
 	coder  *coder
 	pos    int64 // bytes of packed data written so far
@@ -90,6 +98,11 @@ type fileRecord struct {
 	// twice, and a reader that sees only the first vector calls it an empty file.
 	dir   bool
 	empty bool
+	// link marks a symbolic link: its stream holds the target path, and the
+	// attribute word carries S_IFLNK.
+	link bool
+	// mtime is a Windows FILETIME (100 ns ticks since 1601), 0 when undefined.
+	mtime uint64
 }
 
 // hasStream is true for the entries a pack stream was written for.
@@ -102,7 +115,22 @@ func (f fileRecord) hasStream() bool { return !f.dir && !f.empty }
 const (
 	sIFDIR = 0o040000
 	sIFREG = 0o100000
+	sIFLNK = 0o120000
 )
+
+// filetimeEpochDelta is the seconds between 1601-01-01 (FILETIME) and 1970-01-01.
+const filetimeEpochDelta = 11644473600
+
+// toFiletime converts t to a FILETIME, or reports that the format cannot hold it.
+func toFiletime(t time.Time) (uint64, error) {
+	s := t.Unix() + filetimeEpochDelta
+	// 1601..~30828 is what a uint64 count of 100 ns ticks reaches; stay well
+	// inside it so the multiplication cannot overflow.
+	if t.Unix() < -filetimeEpochDelta || s > math.MaxInt64/10_000_000 {
+		return 0, fmt.Errorf("sevenzip: ModTime %v is outside the range of a FILETIME", t)
+	}
+	return uint64(s)*10_000_000 + uint64(t.Nanosecond()/100), nil
+}
 
 // Windows attribute bits, which is what the field is named after and holds
 // first. 0x8000 says the high sixteen bits carry a POSIX mode -- an extension,
@@ -119,6 +147,8 @@ func (f fileRecord) attributes() uint32 {
 	win := uint32(attrArchive)
 	if f.dir {
 		win, mode = attrDirectory, mode|sIFDIR
+	} else if f.link {
+		mode |= sIFLNK
 	} else {
 		mode |= sIFREG
 	}
@@ -178,8 +208,36 @@ func (z *Writer) AddDir(name string, perm fs.FileMode) error {
 	if name == "" {
 		return errors.New("sevenzip: a directory with no name")
 	}
-	z.files = append(z.files, fileRecord{name: name, perm: perm, dir: true})
+	mt, err := z.filetime()
+	if err != nil {
+		return err
+	}
+	z.files = append(z.files, fileRecord{name: name, perm: perm, dir: true, mtime: mt})
 	return nil
+}
+
+// filetime is the FILETIME of the Writer's ModTime, or 0 when none is set.
+func (z *Writer) filetime() (uint64, error) {
+	if z.ModTime.IsZero() {
+		return 0, nil
+	}
+	return toFiletime(z.ModTime)
+}
+
+// AddSymlink records a symbolic link to target. The target path is the entry's
+// stream, and the attribute word carries S_IFLNK in its POSIX half, which is how
+// 7-Zip on Unix stores one and how it restores one on extraction.
+func (z *Writer) AddSymlink(name, target string) error {
+	if target == "" {
+		return errors.New("sevenzip: a symbolic link with no target")
+	}
+	w, err := z.create(name, 0o777)
+	if err != nil {
+		return err
+	}
+	z.cur.link = true
+	_, err = io.WriteString(w, target)
+	return err
 }
 
 // AddFile records a file of size bytes and copies them in.
@@ -220,7 +278,11 @@ func (z *Writer) create(name string, perm fs.FileMode) (io.Writer, error) {
 	if name == "" {
 		return nil, errors.New("sevenzip: an entry with no name")
 	}
-	z.cur = &entryWriter{z: z, name: name, perm: perm, crc: crc32.NewIEEE(),
+	mt, err := z.filetime()
+	if err != nil {
+		return nil, err
+	}
+	z.cur = &entryWriter{z: z, name: name, perm: perm, mtime: mt, crc: crc32.NewIEEE(),
 		counted: &countingWriter{w: z.w}}
 	return z.cur, nil
 }
@@ -248,6 +310,8 @@ func (z *Writer) finishEntry() error {
 	z.files = append(z.files, fileRecord{
 		name:       e.name,
 		perm:       e.perm,
+		link:       e.link,
+		mtime:      e.mtime,
 		empty:      e.n == 0,
 		unpackSize: e.n,
 		packSize:   e.counted.n,
@@ -321,6 +385,8 @@ type entryWriter struct {
 	z       *Writer
 	name    string
 	perm    fs.FileMode
+	link    bool
+	mtime   uint64
 	n       int64 // bytes handed IN, which is the unpacked size
 	counted *countingWriter
 	// sink and finish are nil until the first byte arrives, because an entry
@@ -495,7 +561,63 @@ func (z *Writer) writeFilesInfo(b *bytes.Buffer) {
 	_ = writeNumber(b, uint64(attrs.Len()))
 	b.Write(attrs.Bytes())
 
+	z.writeMTimes(b)
+
 	b.WriteByte(idEnd)
+}
+
+// writeMTimes writes kMTime: when every entry has a time, "all defined" (1);
+// when only some do, a defined-bit vector (0 then the bits, MSB first); when
+// none does, nothing. Then the external byte and one 8-byte FILETIME per
+// DEFINED entry.
+func (z *Writer) writeMTimes(b *bytes.Buffer) {
+	var defined []bool
+	for _, f := range z.files {
+		defined = append(defined, f.mtime != 0)
+	}
+	if !anySet(defined) {
+		return
+	}
+	var p bytes.Buffer
+	if allSet(defined) {
+		p.WriteByte(1)
+	} else {
+		p.WriteByte(0)
+		var cur byte
+		var n int
+		for _, set := range defined {
+			if set {
+				cur |= 0x80 >> n
+			}
+			if n++; n == 8 {
+				p.WriteByte(cur)
+				cur, n = 0, 0
+			}
+		}
+		if n > 0 {
+			p.WriteByte(cur)
+		}
+	}
+	p.WriteByte(0) // external: the times are right here
+	for _, f := range z.files {
+		if f.mtime != 0 {
+			var t [8]byte
+			binary.LittleEndian.PutUint64(t[:], f.mtime)
+			p.Write(t[:])
+		}
+	}
+	b.WriteByte(idMTime)
+	_ = writeNumber(b, uint64(p.Len()))
+	b.Write(p.Bytes())
+}
+
+func allSet(bits []bool) bool {
+	for _, v := range bits {
+		if !v {
+			return false
+		}
+	}
+	return true
 }
 
 // writeEmptyVectors marks the entries that carry no stream, and then which of

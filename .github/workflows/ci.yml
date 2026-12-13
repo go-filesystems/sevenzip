@@ -70,6 +70,21 @@ jobs:
       - name: Test
         run: CGO_ENABLED=0 GOARCH=386 go test -timeout 5m ./...
 
+  # Known-vulnerability scan of the dependencies and the standard library this
+  # module builds against (audit 2026-12-11: govulncheck was absent).
+  govulncheck:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.5'
+          check-latest: true
+          cache: true
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
   # Every target the fleet ships for, CGO-free. A driver that reads a
   # byte order wrong shows up here and nowhere else: s390x is big-endian.
   cross:
