@@ -203,3 +203,25 @@ func TestFiletimeBoundaries(t *testing.T) {
 		t.Errorf("unix epoch = %d, %v", v, err)
 	}
 }
+
+// With no time defined for any entry the property must not be written at all:
+// an all-undefined vector would be a valid header that says nothing, and would
+// make every default archive longer.
+func TestNoTimesWritesNoMTimeProperty(t *testing.T) {
+	z, _ := NewWriter(&memFile{})
+	w, _ := z.Create("a")
+	io.WriteString(w, "a")
+	if err := z.AddDir("d", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var b bytes.Buffer
+	z.writeMTimes(&b)
+	if b.Len() != 0 {
+		t.Fatalf("wrote %d bytes of kMTime with no time defined: % x", b.Len(), b.Bytes())
+	}
+	z.files[0].mtime = 1
+	z.writeMTimes(&b)
+	if b.Len() == 0 || b.Bytes()[0] != idMTime {
+		t.Fatalf("a defined time wrote %x", b.Bytes())
+	}
+}
