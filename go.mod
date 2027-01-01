@@ -3,7 +3,7 @@ module github.com/go-filesystems/sevenzip
 go 1.27.4
 
 require (
-	github.com/bodgit/sevenzip v1.6.7
+	github.com/bodgit/sevenzip v1.6.11
 	github.com/ulikunitz/xz v0.5.18
 )
 
